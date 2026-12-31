@@ -11,9 +11,7 @@ struct ConviertoApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .frame(minWidth: 400, minHeight: 500)
                 .preferredColorScheme(isDarkMode ? .dark : .light)
-                .background(WindowAccessor())
                 .sheet(isPresented: $showingUpdateSheet) {
                     MenuBarView(updater: updater)
                 }
@@ -29,7 +27,8 @@ struct ConviertoApp: App {
                 .coordinateSpace(name: "window")
                 .clipShape(Rectangle())
         }
-        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 640, height: 460)
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates...") {

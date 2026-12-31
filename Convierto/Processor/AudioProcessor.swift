@@ -231,20 +231,12 @@ class AudioProcessor: BaseConverter {
     ) async throws -> ProcessingResult {
         logger.debug("🎵 Converting audio format to \(format.identifier)")
         
-        if format == .wav || format.identifier == "com.microsoft.waveform-audio" {
-            // Use AVAssetWriter for WAV conversion
-            return try await convertToWAV(from: asset, to: outputURL, metadata: metadata, progress: progress)
+        if format == .wav {
+            return try await writeAudio(asset, to: outputURL, format: format, metadata: metadata, progress: progress)
         }
-        
-        // For MP3 conversion, we'll first convert to M4A then use an encoder to convert to MP3
-        if format == .mp3 {
-            return try await convertToMP3(from: asset, metadata: metadata, progress: progress)
-        }
-        
-        // For other formats, use AVAssetExportSession
-        let presetName = try determineAudioPreset(for: format)
-        logger.debug("📝 Using preset: \(presetName)")
-        
+        guard format == .mpeg4Audio else { throw ConversionError.unsupportedFormat(format: format) }
+        let presetName = AVAssetExportPresetAppleM4A
+
         guard let exportSession = AVAssetExportSession(asset: asset, presetName: presetName) else {
             throw ConversionError.exportFailed(reason: "Failed to create export session")
         }
@@ -267,8 +259,8 @@ class AudioProcessor: BaseConverter {
             }
         }
         
-        await exportSession.export()
-        progressTask.cancel()
+        defer { progressTask.cancel() }
+        try await exportSession.exportCancellably()
         
         if let error = exportSession.error {
             logger.error("❌ Export failed: \(error.localizedDescription)")
@@ -284,270 +276,91 @@ class AudioProcessor: BaseConverter {
         )
     }
     
-    private func convertToMP3(
-        from asset: AVAsset,
-        metadata: ConversionMetadata,
-        progress: Progress
-    ) async throws -> ProcessingResult {
-        logger.debug("🎵 Starting MP3 conversion process")
-        
-        // First convert to M4A as intermediate format
-        let intermediateURL = try await CacheManager.shared.createTemporaryURL(for: "m4a")
-        let finalURL = try await CacheManager.shared.createTemporaryURL(for: "mp3")
-        
-        // Create export session for M4A
-        guard let exportSession = AVAssetExportSession(
-            asset: asset,
-            presetName: AVAssetExportPresetAppleM4A
-        ) else {
-            throw ConversionError.exportFailed(reason: "Failed to create export session")
+    private static let pcm: [String: Any] = [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVSampleRateKey: 44100.0,
+        AVNumberOfChannelsKey: 2,
+        AVLinearPCMBitDepthKey: 16,
+        AVLinearPCMIsFloatKey: false,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsNonInterleaved: false
+    ]
+
+    // Check the actual container and encoder combination before offering it.
+    static func canWrite(_ format: UTType) -> Bool {
+        // AVAssetWriter raises an Objective-C exception for unsupported MP3 output.
+        guard format == .wav else { return false }
+        let probe = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("wav")
+        defer { try? FileManager.default.removeItem(at: probe) }
+        guard let writer = try? AVAssetWriter(outputURL: probe, fileType: .wav) else {
+            return false
         }
-        
-        exportSession.outputURL = intermediateURL
-        exportSession.outputFileType = .m4a
-        
-        // Track progress for first half of conversion
-        let progressTask = Task {
-            while !Task.isCancelled {
-                await MainActor.run {
-                    let halfProgress = exportSession.progress * 0.5
-                    progress.completedUnitCount = Int64(halfProgress * 100)
-                    NotificationCenter.default.post(
-                        name: .processingProgressUpdated,
-                        object: nil,
-                        userInfo: ["progress": halfProgress]
-                    )
-                }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-        
-        await exportSession.export()
-        progressTask.cancel()
-        
-        if let error = exportSession.error {
-            logger.error("❌ M4A export failed: \(error.localizedDescription)")
-            throw ConversionError.exportFailed(reason: error.localizedDescription)
-        }
-        
-        // Now convert M4A to MP3 using AVAssetReader/Writer
-        let m4aAsset = AVAsset(url: intermediateURL)
-        try await convertM4AToMP3(m4aAsset, to: finalURL, progress: progress)
-        
-        // Clean up intermediate file
-        try? FileManager.default.removeItem(at: intermediateURL)
-        
-        return ProcessingResult(
-            outputURL: finalURL,
-            originalFileName: metadata.originalFileName ?? "audio",
-            suggestedFileName: "converted_audio.mp3",
-            fileType: .mp3,
-            metadata: metadata.toDictionary()
-        )
+        return writer.canApply(outputSettings: pcm, forMediaType: .audio)
     }
-    
-    private func convertM4AToMP3(
+
+    private func writeAudio(
         _ asset: AVAsset,
         to outputURL: URL,
-        progress: Progress
-    ) async throws {
-        guard let audioTrack = try await asset.loadTracks(withMediaType: .audio).first else {
-            throw ConversionError.conversionFailed(reason: "No audio track found")
-        }
-        
-        // Create asset reader
-        guard let reader = try? AVAssetReader(asset: asset) else {
-            throw ConversionError.conversionFailed(reason: "Failed to create asset reader")
-        }
-        
-        let outputSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEGLayer3,
-            AVSampleRateKey: 44100.0,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: settings.audioBitRate
-        ]
-        
-        let readerOutput = AVAssetReaderTrackOutput(
-            track: audioTrack,
-            outputSettings: [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-                AVSampleRateKey: 44100.0,
-                AVNumberOfChannelsKey: 2
-            ]
-        )
-        
-        reader.add(readerOutput)
-        
-        // Create asset writer
-        guard let writer = try? AVAssetWriter(outputURL: outputURL, fileType: .mp3) else {
-            throw ConversionError.conversionFailed(reason: "Failed to create asset writer")
-        }
-        
-        let writerInput = AVAssetWriterInput(
-            mediaType: .audio,
-            outputSettings: outputSettings
-        )
-        writer.add(writerInput)
-        
-        guard reader.startReading() else {
-            throw ConversionError.conversionFailed(reason: "Failed to start reading")
-        }
-        
-        guard writer.startWriting() else {
-            throw ConversionError.conversionFailed(reason: "Failed to start writing")
-        }
-        
-        writer.startSession(atSourceTime: .zero)
-        
-        await withCheckedContinuation { continuation in
-            writerInput.requestMediaDataWhenReady(on: DispatchQueue(label: "com.convierto.mp3conversion")) {
-                while writerInput.isReadyForMoreMediaData {
-                    if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
-                        writerInput.append(sampleBuffer)
-                    } else {
-                        writerInput.markAsFinished()
-                        continuation.resume()
-                        break
-                    }
-                }
-            }
-        }
-        
-        await writer.finishWriting()
-        
-        if writer.status == .failed {
-            throw ConversionError.conversionFailed(reason: writer.error?.localizedDescription ?? "Unknown error")
-        }
-    }
-    
-    private func convertToWAV(
-        from asset: AVAsset,
-        to outputURL: URL,
+        format: UTType,
         metadata: ConversionMetadata,
         progress: Progress
     ) async throws -> ProcessingResult {
-        logger.debug("🎵 Converting to WAV format")
-        
-        // Get the audio track
-        guard let audioTrack = try await asset.loadTracks(withMediaType: .audio).first else {
-            throw ConversionError.conversionFailed(reason: "No audio track found")
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
+            throw ConversionError.conversionFailed(reason: "No audio track found.")
         }
-        
-        // Create asset reader
-        guard let reader = try? AVAssetReader(asset: asset) else {
-            throw ConversionError.conversionFailed(reason: "Failed to create asset reader")
+        let duration = try await asset.load(.duration).seconds
+        guard format == .wav else { throw ConversionError.unsupportedFormat(format: format) }
+        let reader = try AVAssetReader(asset: asset)
+        let readerOutput = AVAssetReaderTrackOutput(track: track, outputSettings: Self.pcm)
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .wav)
+        let encoding = Self.pcm
+        guard reader.canAdd(readerOutput), writer.canApply(outputSettings: encoding, forMediaType: .audio) else {
+            throw ConversionError.unsupportedFormat(format: format)
         }
-        
-        // Configure output settings for WAV
-        let outputSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatLinearPCM,
-            AVSampleRateKey: 44100.0,
-            AVNumberOfChannelsKey: 2,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
-            AVLinearPCMIsBigEndianKey: false,
-            AVLinearPCMIsNonInterleaved: false
-        ]
-        
-        let readerOutput = AVAssetReaderTrackOutput(
-            track: audioTrack,
-            outputSettings: outputSettings
-        )
+        let writerInput = AVAssetWriterInput(mediaType: .audio, outputSettings: encoding)
+        guard writer.canAdd(writerInput) else { throw ConversionError.unsupportedFormat(format: format) }
         reader.add(readerOutput)
-        
-        // Create asset writer
-        guard let writer = try? AVAssetWriter(outputURL: outputURL, fileType: .wav) else {
-            throw ConversionError.conversionFailed(reason: "Failed to create asset writer")
-        }
-        
-        // Configure writer input
-        let writerInput = AVAssetWriterInput(
-            mediaType: .audio,
-            outputSettings: outputSettings
-        )
         writer.add(writerInput)
-        
-        // Start reading/writing
-        guard reader.startReading() else {
-            throw ConversionError.conversionFailed(reason: "Failed to start reading")
+        defer {
+            if reader.status == .reading { reader.cancelReading() }
+            if writer.status == .writing { writer.cancelWriting() }
+            if writer.status != .completed { try? FileManager.default.removeItem(at: outputURL) }
         }
-        
-        guard writer.startWriting() else {
-            throw ConversionError.conversionFailed(reason: "Failed to start writing")
+        guard reader.startReading(), writer.startWriting() else {
+            throw ConversionError.exportFailed(reason: "Could not start the audio encoder.")
         }
-        
         writer.startSession(atSourceTime: .zero)
-        
-        // Process audio samples
-        while reader.status == .reading {
-            if let sampleBuffer = readerOutput.copyNextSampleBuffer() {
-                if writerInput.isReadyForMoreMediaData {
-                    writerInput.append(sampleBuffer)
-                } else {
-                    try await Task.sleep(nanoseconds: 10_000_000) // 10ms
-                }
-            } else {
-                writerInput.markAsFinished()
-                break
+        // Keep the current buffer until the writer can accept it.
+        while let sample = readerOutput.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            while !writerInput.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw ConversionError.exportFailed(reason: "Audio writer stopped.") }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            guard writerInput.append(sample) else { throw ConversionError.exportFailed(reason: "Could not write audio.") }
+            let position = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if duration > 0, position.isFinite {
+                progress.completedUnitCount = Int64(min(100, max(0, position / duration * 100)))
             }
         }
-        
-        // Finish writing
+        guard reader.status == .completed else { throw ConversionError.invalidInput }
+        writerInput.markAsFinished()
+
         await writer.finishWriting()
-        
-        if writer.status == .failed {
-            throw ConversionError.conversionFailed(reason: writer.error?.localizedDescription ?? "Unknown error")
+        guard writer.status == .completed else {
+            throw ConversionError.exportFailed(reason: writer.error?.localizedDescription ?? "Could not finish the audio file.")
         }
-        
         return ProcessingResult(
             outputURL: outputURL,
             originalFileName: metadata.originalFileName ?? "audio",
-            suggestedFileName: "converted_audio.wav",
-            fileType: .wav,
+            suggestedFileName: "converted_audio." + outputURL.pathExtension,
+            fileType: format,
             metadata: metadata.toDictionary()
         )
     }
-    
-    private func determineAudioPreset(for format: UTType) throws -> String {
-        switch format {
-        case _ where format == .wav || format.identifier == "com.microsoft.waveform-audio":
-            return AVAssetExportPresetAppleM4A // Use M4A preset for WAV conversion
-        case _ where format == .mp3:
-            return AVAssetExportPresetAppleM4A
-        case _ where format == .m4a:
-            return AVAssetExportPresetAppleM4A
-        case _ where format.conforms(to: .audio):
-            logger.debug("⚠️ Generic audio format, using highest quality preset")
-            return AVAssetExportPresetHighestQuality
-        default:
-            throw ConversionError.unsupportedConversion("Unsupported audio format: \(format.identifier)")
-        }
-    }
-    
-    private func getAudioSettings(for format: UTType) -> [String: Any] {
-        switch format {
-        case _ where format == .wav:
-            return [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsFloatKey: false,
-                AVLinearPCMIsBigEndianKey: false,
-                AVSampleRateKey: 44100.0,
-                AVNumberOfChannelsKey: 2
-            ]
-        default:
-            return [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 44100.0,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: settings.audioBitRate
-            ]
-        }
-    }
-    
+
     override func getAVFileType(for format: UTType) -> AVFileType {
         switch format {
         case _ where format == .wav || format.identifier == "com.microsoft.waveform-audio":
@@ -665,7 +478,7 @@ class AudioProcessor: BaseConverter {
         exportSession.outputURL = finalURL
         exportSession.outputFileType = .mp4
         
-        await exportSession.export()
+        try await exportSession.exportCancellably()
         
         guard exportSession.status == .completed else {
             throw ConversionError.exportFailed(reason: "Failed to finalize merged video")

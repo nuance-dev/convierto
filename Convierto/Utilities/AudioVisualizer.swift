@@ -77,7 +77,7 @@ class AudioVisualizer {
         let timeStep = duration.seconds / Double(actualFrameCount)
         
         for frameIndex in 0..<actualFrameCount {
-            if Task.isCancelled { break }
+            try Task.checkCancellation()
             let progress = Double(frameIndex) / Double(actualFrameCount)
             progressHandler?(progress)
             
@@ -411,7 +411,7 @@ class AudioVisualizer {
         }
         
         logger.debug("Initializing video writer")
-        let writer = try AVAssetWriter(url: outputURL, fileType: .mp4)
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -455,21 +455,26 @@ class AudioVisualizer {
             ]
         )
         
-        writer.startWriting()
+        guard writer.startWriting() else { throw ConversionError.exportFailed(reason: "Could not start the video writer.") }
+        defer { if writer.status == .writing { writer.cancelWriting() } }
         writer.startSession(atSourceTime: .zero)
         
         let durationInSeconds = duration.seconds
         let frameDuration = CMTime(seconds: durationInSeconds / Double(frames.count), preferredTimescale: 600)
         
         for (index, frame) in frames.enumerated() {
+            try Task.checkCancellation()
             let pixelBuffer = try await createPixelBuffer(from: frame)
             
             while !videoInput.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw ConversionError.exportFailed(reason: "Video writer stopped.") }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
             
             let presentationTime = CMTimeMultiply(frameDuration, multiplier: Int32(index))
-            adaptor.append(pixelBuffer, withPresentationTime: presentationTime)
+            guard adaptor.append(pixelBuffer, withPresentationTime: presentationTime) else {
+                throw ConversionError.exportFailed(reason: "Could not write a video frame.")
+            }
             
             progressHandler?(Double(index) / Double(frames.count) * 0.8)
         }
@@ -482,6 +487,7 @@ class AudioVisualizer {
         }
         
         await writer.finishWriting()
+        guard writer.status == .completed else { throw ConversionError.exportFailed(reason: "Could not finish the video.") }
         progressHandler?(1.0)
         
         return ProcessingResult(
@@ -561,6 +567,7 @@ class AudioVisualizer {
         let samplesPerFrame = samples.count / frameCount
         
         for frameIndex in 0..<frameCount {
+            try Task.checkCancellation()
             let startIndex = frameIndex * samplesPerFrame
             let endIndex = min(startIndex + samplesPerFrame, samples.count)
             let frameSamples = Array(samples[startIndex..<endIndex])

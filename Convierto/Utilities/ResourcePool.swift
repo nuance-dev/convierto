@@ -79,7 +79,8 @@ actor ResourcePool {
         try await checkMemoryAvailability(required: requiredMemory)
         
         // Check if we have too many active tasks
-        if activeTasks.count >= queue.maxConcurrentOperationCount {
+        // The caller has already registered the current task.
+        if activeTasks.count > queue.maxConcurrentOperationCount {
             throw ConversionError.resourceExhausted(resource: "Maximum concurrent tasks reached")
         }
     }

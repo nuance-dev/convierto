@@ -8,14 +8,18 @@ A powerful, native macOS app that intelligently converts files while maintaining
 
 ## ✨ Features
 
-### File Support
+### File support
 
-- **PDFs**: Smart conversion while preserving readability
-- **Images**: JPEG, PNG, HEIC, TIFF, GIF (including animated), BMP, WebP, SVG, RAW (CR2, NEF, ARW), ICO
-- **Videos**: MP4, MOV, AVI, MPEG/MPG
-- **Audio**: MP3, WAV, AIFF, M4A, AAC
-- **Documents**: PDF
+Choose images, PDFs, movies or audio that macOS can read. Available outputs depend on the input, installed encoders and media tracks.
 
+| Input | Outputs |
+| --- | --- |
+| Image | Image I/O formats or PDF. Animated GIFs export their first frame. |
+| PDF | PNG, JPEG or TIFF. Multiple pages become a folder of numbered images. Pages render at 144 dpi with white JPEG backgrounds and transparent PNG or TIFF backgrounds. |
+| Movie | MP4 or MOV, extracted audio, or the first frame as PNG, JPEG or TIFF |
+| Audio | M4A or WAV, MP4 visualization, or a waveform image |
+
+### Earlier release demo
 
 https://github.com/user-attachments/assets/c2dea2d9-8a25-4b5f-902a-5aeca3aafce2
 
@@ -24,8 +28,8 @@ https://github.com/user-attachments/assets/c2dea2d9-8a25-4b5f-902a-5aeca3aafce2
 ### Core Features
 
 - **Smart Conversion**: Intelligent format detection and optimal conversion settings
-- **Batch Processing**: Convert multiple files simultaneously
-- **Real-time Progress**: Detailed conversion progress with stage indicators
+- **Batch Processing**: Convert up to two files at once
+- **Progress and recovery**: Stop a batch, retry failed files and save successful results independently
 - **Format Preview**: Visual preview of input and output formats
 - **Drag & Drop**: Intuitive file handling with drag and drop support
 - **Dark Mode**: Seamless integration with macOS appearance settings
@@ -41,9 +45,10 @@ https://github.com/user-attachments/assets/c2dea2d9-8a25-4b5f-902a-5aeca3aafce2
 
 1. Download the latest version from the [releases page](https://github.com/nuance-dev/Convierto/releases)
 2. Open the app
-3. Drop your files or click to browse
-4. Select your desired output format
-5. Let Convierto handle the rest!
+3. In the development build, drop files anywhere in the window or press **⌘O**. Add more files the same way.
+4. Choose an output for each file. **⌘K** shows formats shared by all pending files. Before import, it sets a preference for compatible files.
+5. Press **Return** to convert. **Esc** stops the batch and keeps completed results.
+6. Press **⌘S** to save ready results. A batch uses one folder and numbers duplicate names. Use the row actions to save individually or reveal saved files in Finder.
 
 ## 🛠 Technical Details
 
@@ -52,12 +57,22 @@ https://github.com/user-attachments/assets/c2dea2d9-8a25-4b5f-902a-5aeca3aafce2
 - Optimized for Apple Silicon
 - Uses native macOS media processing capabilities
 
+### Verification
+
+Run the queue and filesystem checks with Swift 5.9 or later from the repository root.
+
+```sh
+swiftc Convierto/Processor/ConversionQueue.swift Tests/ConversionQueueTests.swift -o queue-tests
+./queue-tests
+```
+
+On a Mac with Xcode and a graphical session, run `Tests/check-native.sh` to check JPEG, TIFF, PDF, WAV, M4A, MOV, MP4 and retry behavior using generated files. MP3 output is disabled because AVAssetWriter cannot create that container. It saves light and dark captures of the hosted SwiftUI content in a new temporary directory. Check Finder drops, sandbox permissions, save panels, VoiceOver and media codecs in the signed application separately.
+
 ## 🔮 Coming Soon
 
 - Additional format support
 - Advanced conversion settings
 - Preset management
-- Keyboard shortcuts
 - Workflow automation
 
 ## 🤝 Contributing

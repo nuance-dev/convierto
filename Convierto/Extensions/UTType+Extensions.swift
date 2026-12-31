@@ -2,12 +2,11 @@ import UniformTypeIdentifiers
 
 extension UTType {
     // Image formats - using optional initialization
-    static let webP = UTType("public.webp") ?? .png
     static let raw = UTType("public.camera-raw-image") ?? .jpeg
     
     // Audio formats
     static let aac = UTType("public.aac-audio") ?? .mp3
-    static let m4a = UTType("public.mpeg-4-audio") ?? .mp3
+    static let m4a = UTType.mpeg4Audio
     static let aiff = UTType("public.aiff-audio") ?? .wav
     static let midi = UTType("public.midi-audio") ?? .mp3
     

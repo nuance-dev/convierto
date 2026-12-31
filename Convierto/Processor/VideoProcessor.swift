@@ -143,7 +143,11 @@ class VideoProcessor: BaseConverter {
         }
         
         exportSession.outputURL = outputURL
-        exportSession.outputFileType = getAVFileType(for: format)
+        let container: AVFileType = format == .quickTimeMovie ? .mov : .mp4
+        guard exportSession.supportedFileTypes.contains(container) else {
+            throw ConversionError.unsupportedFormat(format: format)
+        }
+        exportSession.outputFileType = container
         
         // Apply optional audio mix
         if let audioMix = try? await createAudioMix(for: asset) {
@@ -151,16 +155,8 @@ class VideoProcessor: BaseConverter {
             exportSession.audioMix = audioMix
         }
         
-        // Apply video composition if needed
-        if format.conforms(to: .audiovisualContent) {
-            if let videoComposition = try? await createVideoComposition(for: asset) {
-                logger.debug("🎥 Applying video composition to export session")
-                exportSession.videoComposition = videoComposition
-            } else {
-                logger.debug("🎥 No video composition applied")
-            }
-        }
-        
+        // A container conversion should retain the track transform, frame timing
+        // and dimensions. A fixed render canvas can crop or pad the source.
         logger.debug("▶️ Starting export session")
         
         let progressTask = Task {
@@ -173,8 +169,8 @@ class VideoProcessor: BaseConverter {
             }
         }
         
-        await exportSession.export()
-        progressTask.cancel()
+        defer { progressTask.cancel() }
+        try await exportSession.exportCancellably()
         
         switch exportSession.status {
         case .completed:
@@ -227,45 +223,6 @@ class VideoProcessor: BaseConverter {
         )
     }
     
-    private func createVideoComposition(for asset: AVAsset) async throws -> AVMutableVideoComposition {
-        logger.debug("🎥 Creating video composition")
-        
-        guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
-            logger.error("❌ No video track found for composition")
-            throw ConversionError.conversionFailed(reason: "No video track found")
-        }
-        
-        let trackSize = try await videoTrack.load(.naturalSize)
-        let transform = try await videoTrack.load(.preferredTransform)
-        let duration = try await asset.load(.duration)
-        
-        let targetSize = settings.maintainAspectRatio
-            ? calculateAspectFitSize(trackSize, target: settings.targetSize)
-            : settings.targetSize
-        
-        let composition = AVMutableVideoComposition()
-        composition.renderSize = targetSize
-        composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(settings.frameRate))
-        
-        let instruction = AVMutableVideoCompositionInstruction()
-        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
-        
-        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
-        layerInstruction.setTransform(transform, at: .zero)
-        
-        instruction.layerInstructions = [layerInstruction]
-        composition.instructions = [instruction]
-        
-        return composition
-    }
-    
-    private func calculateAspectFitSize(_ originalSize: CGSize, target: CGSize) -> CGSize {
-        let widthRatio = target.width / originalSize.width
-        let heightRatio = target.height / originalSize.height
-        let scale = min(widthRatio, heightRatio)
-        return CGSize(width: originalSize.width * scale, height: originalSize.height * scale)
-    }
-    
     private func extractMetadata(from asset: AVAsset) async throws -> [String: Any] {
         var metadata: [String: Any] = [:]
         
@@ -307,7 +264,8 @@ class VideoProcessor: BaseConverter {
         }
         
         // Set up export parameters
-        let extensionForAudio = format == .mp3 ? "m4a" : format.preferredFilenameExtension ?? "m4a"
+        guard format == .mpeg4Audio else { throw ConversionError.unsupportedFormat(format: format) }
+        let extensionForAudio = "m4a"
         let outputURL = try CacheManager.shared.createTemporaryURL(for: extensionForAudio)
         
         exportSession.outputURL = outputURL
@@ -326,17 +284,12 @@ class VideoProcessor: BaseConverter {
         }
         
         logger.debug("▶️ Starting audio extraction")
-        await exportSession.export()
-        progressTask.cancel()
+        defer { progressTask.cancel() }
+        try await exportSession.exportCancellably()
         
         switch exportSession.status {
         case .completed:
             logger.debug("✅ Audio extraction completed")
-            
-            // If MP3 is requested, convert M4A to MP3
-            if format == .mp3 {
-                return try await convertM4AToMP3(outputURL, metadata: metadata)
-            }
             
             let resultMetadata = try await extractMetadata(from: asset)
             return ProcessingResult(
@@ -359,77 +312,6 @@ class VideoProcessor: BaseConverter {
         default:
             let statusRaw = exportSession.status.rawValue
             logger.error("❌ Audio extraction ended with unexpected status: \(statusRaw)")
-            throw ConversionError.exportFailed(reason: "Unexpected export status: \(statusRaw)")
-        }
-    }
-    
-    private func convertM4AToMP3(_ inputURL: URL, metadata: ConversionMetadata) async throws -> ProcessingResult {
-        logger.debug("🎵 Converting M4A to MP3")
-        
-        // First create a temporary M4A file
-        let tempM4AURL = try await CacheManager.shared.createTemporaryURL(for: "m4a")
-        let asset = AVURLAsset(url: inputURL)
-        
-        // Create export session with audio preset
-        guard let exportSession = AVAssetExportSession(
-            asset: asset,
-            presetName: AVAssetExportPresetAppleM4A
-        ) else {
-            throw ConversionError.exportFailed(reason: "Failed to create export session for MP3 conversion")
-        }
-        
-        exportSession.outputURL = tempM4AURL
-        exportSession.outputFileType = .m4a
-        exportSession.audioTimePitchAlgorithm = .spectral
-        
-        logger.debug("▶️ Starting M4A export")
-        await exportSession.export()
-        
-        switch exportSession.status {
-        case .completed:
-            logger.debug("✅ M4A export completed successfully")
-            
-            // Create final MP3 URL
-            let mp3URL = try await CacheManager.shared.createTemporaryURL(for: "mp3")
-            
-            // Ensure we have write permissions for the output directory
-            let outputDirectory = mp3URL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(
-                at: outputDirectory,
-                withIntermediateDirectories: true,
-                attributes: nil
-            )
-            
-            // Remove any existing file at the destination
-            if FileManager.default.fileExists(atPath: mp3URL.path) {
-                try FileManager.default.removeItem(at: mp3URL)
-            }
-            
-            // Move the M4A file to MP3
-            try FileManager.default.moveItem(at: tempM4AURL, to: mp3URL)
-            
-            logger.debug("✅ File successfully moved to: \(mp3URL.path)")
-            
-            return ProcessingResult(
-                outputURL: mp3URL,
-                originalFileName: metadata.originalFileName ?? "audio",
-                suggestedFileName: "converted_audio.mp3",
-                fileType: .mp3,
-                metadata: metadata.toDictionary()
-            )
-            
-        case .failed:
-            let errorMessage = exportSession.error?.localizedDescription ?? "Unknown error"
-            logger.error("❌ MP3 conversion failed: \(errorMessage)")
-            throw ConversionError.exportFailed(reason: "Failed to convert to MP3: \(errorMessage)")
-            
-        case .cancelled:
-            logger.error("❌ MP3 conversion cancelled")
-            throw ConversionError.exportFailed(reason: "MP3 conversion was cancelled")
-            
-        default:
-            let statusRaw = exportSession.status.rawValue
-            logger.error("❌ MP3 conversion ended with unexpected status: \(statusRaw)")
             throw ConversionError.exportFailed(reason: "Unexpected export status: \(statusRaw)")
         }
     }

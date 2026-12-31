@@ -214,7 +214,7 @@ class ImageProcessor: BaseConverter {
                 for: format.preferredFilenameExtension ?? "mp4"
             )
             
-            let videoWriter = try AVAssetWriter(url: outputURL, fileType: .mp4)
+            let videoWriter = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
             let videoSettings: [String: Any] = [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: Int(image.size.width),
@@ -414,7 +414,7 @@ class ImageProcessor: BaseConverter {
             throw ConversionError.invalidInput
         }
         
-        let videoWriter = try AVAssetWriter(url: outputURL, fileType: .mp4)
+        let videoWriter = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: Int(firstImage.size.width),

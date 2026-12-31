@@ -4,17 +4,16 @@ import UniformTypeIdentifiers
 import AppKit
 import Vision
 import CoreGraphics
+import ImageIO
 import os.log
 
 class DocumentProcessor: BaseConverter {
-    private let imageProcessor: ImageProcessor
     private let resourcePool: ResourcePool
     private let maxPageBufferSize: UInt64 = 100 * 1024 * 1024 // 100MB per page
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Convierto", category: "DocumentProcessor")
     
     required init(settings: ConversionSettings = ConversionSettings()) throws {
         self.resourcePool = ResourcePool.shared
-        self.imageProcessor = try ImageProcessor(settings: settings)
         try super.init(settings: settings)
     }
     
@@ -96,9 +95,8 @@ class DocumentProcessor: BaseConverter {
             guard let page = document.page(at: 0) else {
                 throw ConversionError.documentProcessingFailed(reason: "Invalid PDF page")
             }
-            let image = renderPDFPage(page)
             let outputURL = try CacheManager.shared.createTemporaryURL(for: outputFormat.preferredFilenameExtension ?? "jpg")
-            try await imageProcessor.saveImage(image, format: outputFormat, to: outputURL, metadata: metadata)
+            try renderPDFPage(page, format: outputFormat, to: outputURL)
             progress.completedUnitCount = 100
             
             return ProcessingResult(
@@ -113,31 +111,6 @@ class DocumentProcessor: BaseConverter {
         }
     }
     
-    private func convertSinglePage(
-        _ page: PDFPage?,
-        format: UTType,
-        metadata: ConversionMetadata,
-        progress: Progress
-    ) async throws -> ProcessingResult {
-        guard let page = page else {
-            throw ConversionError.documentProcessingFailed(reason: "Invalid PDF page")
-        }
-        
-        let outputURL = try CacheManager.shared.createTemporaryURL(for: format.preferredFilenameExtension ?? "jpg")
-        let image = renderPDFPage(page)
-        
-        try await imageProcessor.saveImage(image, format: format, to: outputURL, metadata: metadata)
-        progress.completedUnitCount = 100
-        
-        return ProcessingResult(
-            outputURL: outputURL,
-            originalFileName: metadata.originalFileName ?? "document",
-            suggestedFileName: "converted_page." + (format.preferredFilenameExtension ?? "jpg"),
-            fileType: format,
-            metadata: nil
-        )
-    }
-    
     private func convertMultiplePages(
         _ document: PDFDocument,
         format: UTType,
@@ -150,20 +123,21 @@ class DocumentProcessor: BaseConverter {
         try fileManager.createDirectory(at: outputDir, withIntermediateDirectories: true)
         
         progress.totalUnitCount = Int64(document.pageCount)
-        var convertedFiles: [URL] = []
+        var completed = false
+        defer { if !completed { try? fileManager.removeItem(at: outputDir) } }
         
         for pageIndex in 0..<document.pageCount {
-            guard let page = document.page(at: pageIndex) else { continue }
+            try Task.checkCancellation()
+            guard let page = document.page(at: pageIndex) else { throw ConversionError.invalidInput }
             
             let pageURL = outputDir.appendingPathComponent("page_\(pageIndex + 1).\(format.preferredFilenameExtension ?? "jpg")")
-            let image = renderPDFPage(page)
-            
-            try await imageProcessor.saveImage(image, format: format, to: pageURL, metadata: metadata)
-            convertedFiles.append(pageURL)
-            
+            try autoreleasepool {
+                try renderPDFPage(page, format: format, to: pageURL)
+            }
             progress.completedUnitCount = Int64(pageIndex + 1)
         }
         
+        completed = true
         return ProcessingResult(
             outputURL: outputDir,
             originalFileName: metadata.originalFileName ?? "document",
@@ -173,23 +147,45 @@ class DocumentProcessor: BaseConverter {
         )
     }
     
-    private func renderPDFPage(_ page: PDFPage) -> NSImage {
-        autoreleasepool {
-            let pageRect = page.bounds(for: .mediaBox)
-            let renderer = NSImage(size: pageRect.size)
-            
-            renderer.lockFocus()
-            if let context = NSGraphicsContext.current {
-                context.imageInterpolation = .high
-                context.shouldAntialias = true
-                page.draw(with: .mediaBox, to: context.cgContext)
-            }
-            renderer.unlockFocus()
-            
-            return renderer
+    private func renderPDFPage(_ page: PDFPage, format: UTType, to url: URL) throws {
+        try Task.checkCancellation()
+        let box = page.bounds(for: .mediaBox)
+        let sideways = page.rotation % 180 != 0
+        let size = sideways ? CGSize(width: box.height, height: box.width) : box.size
+        // Use a fixed 144 dpi canvas independent of the current display. Bound the
+        // allocation before converting potentially untrusted page sizes to Int.
+        let width = ceil(size.width * 2), height = ceil(size.height * 2)
+        guard width >= 1, height >= 1, width <= 16384, height <= 16384,
+              width * height * 4 <= CGFloat(maxPageBufferSize),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: Int(width), height: Int(height),
+                                      bitsPerComponent: 8, bytesPerRow: Int(width) * 4,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw ConversionError.documentProcessingFailed(reason: "Cannot render this page size.") }
+
+        let canvas = CGRect(x: 0, y: 0, width: width, height: height)
+        if format == .jpeg {
+            // JPEG has no alpha channel. Composite against paper before encoding.
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(canvas)
+        } else {
+            context.clear(canvas)
+        }
+        context.scaleBy(x: width / size.width, y: height / size.height)
+        context.interpolationQuality = .high
+        page.draw(with: .mediaBox, to: context)
+        guard let pixels = context.makeImage() else { throw ConversionError.invalidInput }
+        try Task.checkCancellation()
+        guard let writer = CGImageDestinationCreateWithURL(url as CFURL, format.identifier as CFString, 1, nil)
+        else { throw ConversionError.unsupportedFormat(format: format) }
+        var properties: [CFString: Any] = [kCGImagePropertyDPIWidth: 144, kCGImagePropertyDPIHeight: 144]
+        if format == .jpeg { properties[kCGImageDestinationLossyCompressionQuality] = settings.imageQuality }
+        CGImageDestinationAddImage(writer, pixels, properties as CFDictionary)
+        guard CGImageDestinationFinalize(writer) else {
+            throw ConversionError.exportFailed(reason: "Could not write the converted page.")
         }
     }
-    
+
     private func convertPDFToVideo(_ url: URL, outputFormat: UTType, metadata: ConversionMetadata, progress: Progress) async throws -> ProcessingResult {
         // For now, throw a more descriptive error
         throw ConversionError.featureNotImplemented(feature: "PDF to video conversion")
