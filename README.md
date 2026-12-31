@@ -1,5 +1,7 @@
 # Convierto - A Free macOS Native File Converter
 
+> New: [**Anyfile**](https://github.com/nuance-dev/anyfile) opens any file, on Mac, Windows, Linux and in the [browser](https://nuance-dev.github.io/anyfile/desk/). Free and open source.
+
 A powerful, native macOS app that intelligently converts files while maintaining quality. Built with SwiftUI for optimal performance and a seamless user experience.
 
 ![convierto-banner](https://github.com/user-attachments/assets/df5a1c1f-bc31-4a70-bacb-f9460d0b7fb1)
